@@ -579,6 +579,7 @@ class AStockDataProvider:
         "流动负债合计": "total_current_liabilities",
         "非流动负债合计": "total_non_current_liabilities",
         "所有者权益合计": "total_equity", "股东权益合计": "total_equity",
+        "所有者权益(或股东权益)合计": "total_equity",
         "归属于母公司股东权益合计": "equity_attributable",
         "归属于母公司股东的权益": "equity_attributable",
     }
@@ -682,7 +683,7 @@ class AStockDataProvider:
             liabilities = val(bitems, "负债合计")
             equity = val(bitems, "归属于母公司股东权益合计", "归属于母公司股东的权益",
                          "所有者权益合计", "股东权益合计", "股东权益")
-            share_capital = val(bitems, "股本")
+            share_capital = val(bitems, "股本", "实收资本(或股本)")
             rows_out.append({
                 "symbol": symbol,
                 "period_end": inc["period_end"],
