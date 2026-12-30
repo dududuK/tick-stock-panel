@@ -89,6 +89,14 @@ class AStockDataClient:
             headers = {"Referer": referer} if referer else None
             try:
                 resp = self._http.get(url, params=params, headers=headers)
+            except (httpx.ConnectTimeout, httpx.ConnectError):
+                time.sleep(1.0)  # 上游偶发连接超时: 串行重试一次, 不并发不连打
+                try:
+                    resp = self._http.get(url, params=params, headers=headers)
+                except httpx.HTTPError as e:
+                    raise AStockDataError(
+                        f"{group} 请求失败 {url}: {type(e).__name__}"
+                    ) from e
             except httpx.HTTPError as e:
                 raise AStockDataError(f"{group} 请求失败 {url}: {type(e).__name__}") from e
             if resp.status_code != 200:
