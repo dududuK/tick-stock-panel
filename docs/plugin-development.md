@@ -396,6 +396,11 @@ uv run --extra dev python -m ruff check app/plugins/<your_plugin>/ tests/test_<y
   - `provider.py` — Provider 实现(实测/文档双字段名映射、百分数→小数制、volume 股→手、上海零点戳 +8h 时区、dump 按 release 版本缓存、软失败、Key 探测)
   - `tests/test_fuyao_provider.py`、`tests/test_fuyao_historical_batch.py` — Provider 与批量历史契约测试, 是新插件的测试范本
 
+- **`backend/app/plugins/a_stock_data/`** — 腾讯/东方财富/新浪免 Key 聚合源(runtime: none, 纯 HTTP 零依赖, 无需 Key)
+  - 提供 `daily`(腾讯不复权日K, 无成交额)、`minute`/`full_minute`(腾讯分钟K, 最近 ≤320 根浅历史, full_minute 仅逐票修复轮)、`realtime`(东财 clist 全市场快照串行限流, 东财不可用时以缓存标的池降级腾讯批量报价)、`depth5`(腾讯报价五档)、`adj_factor`(新浪 hfq 阶梯转单事件比值, 明细列恒空)、`financial`(新浪三表映射 canonical, metrics 推导百分数口径, shares 恒空); 北交所日K/分钟/因子上游不支持, 跳过告警
+  - `client.py` — 串行限流 + 短缓存 + 腾讯 K 线三入口轮换冷却 + 东财 push2/push2delay 双域名
+  - `tests/test_a_stock_data_provider.py` — 假 client 契约测试
+
 插件可抛出 `app.data_providers.base.ProviderRequestError` 将历史分钟请求失败传递给任务层。任务会标记为失败，正常停牌、休市或窗口内无数据仍返回空结果。
 
 Fuyao 股票批量历史日K固定请求 `interval=1d&adjust=none`，并核对响应口径、标的分组、必要字段与日期范围。按 `thscode` 对齐分组，合法空组不重复补查；漏组或批量端点无权限、限频、不可用时回退原单只接口，仍使用原价。单只接口明确返回 `code=1002` 且消息为当前代码的 `Unknown thscode: <symbol>` 时，仅跳过该源未覆盖的标的，保留其本地历史，由核心原有 `zero_row_out` 回报本轮 0 行；同一补查会话的后续时间片不再重复请求该代码。其他参数错误、权限、限频和网络失败仍抛 `ProviderRequestError`，现有流式同步丢弃本轮暂存数据，保留正式分区；设置页试拉显示错误。仅升级股票日K，指数/ETF 路由、除权因子计算、Key 优先级、配置和 Parquet schema 均不变；无新增缓存，沿用现有整包缓存及仓库发布、视图刷新链路。批量端点文档见 [Fuyao 批量历史 K 线](https://fuyao.aicubes.cn/docs/api-reference/prices/#historical-batch)。
