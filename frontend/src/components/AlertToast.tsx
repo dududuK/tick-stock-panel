@@ -108,7 +108,7 @@ export function AlertToastContainer() {
   const customNames = useCustomSignalNames()
   const extFields = prefs?.monitor_ext_fields ?? {
     concept: { field: 'ext_gn_ths.所属概念' },
-    industry: { field: 'ext_hy_ths.所属同花顺行业' },
+    industry: { field: 'ext_hy_ths.所属行业' },
   }
 
   const sub = useCallback(() => {

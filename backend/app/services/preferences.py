@@ -385,7 +385,7 @@ def get_minute_intraday_refresh_interval() -> int:
 # 监控中心个股通知 ext 字段默认配置 (与 ext_presets 内置预设对齐)
 _MONITOR_EXT_FIELDS_DEFAULT = {
     "concept": "ext_gn_ths.所属概念",
-    "industry": "ext_hy_ths.所属同话顺行业",
+    "industry": "ext_hy_ths.所属行业",
 }
 
 
@@ -397,11 +397,16 @@ def _normalize_ext_field(raw) -> dict | None:
     """
     if raw is None:
         return None
+    # 行业字段换源改名: 存量偏好里的旧字段名映射到新名 (含历史笔误「同话顺」)
+    legacy = {
+        "ext_hy_ths.所属同花顺行业": "ext_hy_ths.所属行业",
+        "ext_hy_ths.所属同话顺行业": "ext_hy_ths.所属行业",
+    }
     # 旧格式: 纯字符串 "configId.fieldName"
     if isinstance(raw, str):
-        return {"field": raw}
+        return {"field": legacy.get(raw, raw)}
     if isinstance(raw, dict):
-        field = raw.get("field")
+        field = legacy.get(raw.get("field"), raw.get("field"))
         if not field:
             return None
         return {

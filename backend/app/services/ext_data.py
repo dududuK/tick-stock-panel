@@ -299,7 +299,7 @@ class PullConfig:
         # 集合竞价 /day ~77s) 可调高。config.json 手改写入非法值时归一 30 (fail-closed)
         self.timeout_seconds = (
             int(timeout_seconds) if isinstance(timeout_seconds, (int, float))
-            and 5 <= timeout_seconds <= 300 else 30
+            and 5 <= timeout_seconds <= 3600 else 30
         )
         # ── 分页协议 (仅 GET; 页码经 query 参数传递) ──
         # page_param: 页码参数名 (如 "page"), 配置后按页循环拉取直到空页/短页/上限;

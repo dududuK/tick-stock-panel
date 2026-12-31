@@ -16,12 +16,12 @@
     限制 — 存活表的出厂配方升级必须继续送达。
   - 拉取失败只记 warning, 不阻断启动 (保持「没数据也能跑」)。
 
-数据来源 (概念/行业共用 fuyao 同花顺指数接口):
-  - 板块清单: /api/a-share-index/catalog/ths-index-list (tag=cn_concept / industry)
-  - 板块成分: /api/a-share-index/constituents/ths-stock-list (单板块一次)
-  接口方向为「板块→股票」, fanout 反转为「股票→板块名清单」。
-  鉴权复用 fuyao 行情插件同一凭据 (auth.key_ref = fuyao_api_key), 用户只需
-  在一处填 Key。全量约 390+320 次成分股调用, 8 并发可承受。
+数据来源 (概念/行业共用东方财富板块接口, a-stock-data 免 Key):
+  - 板块清单: 东财 clist fs=m:90+t:3 (概念) / m:90+t:2 (行业)
+  - 板块成分: 东财 clist fs=b:BKxxxx (逐板块, 串行限流 ≥1s/请求)
+  由扩展采集器 a_stock_data.boards 执行 (backend/app/custom/a_stock_data_boards.py),
+  反转为「股票 → 板块名清单」。全量约 500-600 板块/表, 单轮约 10 分钟,
+  schedule_time 凌晨错峰每日一次; 失败占比过高整轮放弃, 保留旧快照。
 
 接入点: app.main.lifespan → ensure_builtin_presets(store.data_dir)
 """
@@ -40,16 +40,14 @@ from app.services.fs_utils import atomic_write_text
 
 logger = logging.getLogger(__name__)
 
-# fuyao 同花顺指数接口 (鉴权 X-api-key, 信封 {code, message, data:{item:[...]}})
+# 东财板块采集器 (a-stock-data 免 Key; 见 custom/a_stock_data_boards.py)
+_BOARDS_COLLECTOR = "a_stock_data.boards"
+# 单轮约 500-600 板块串行限流约 10 分钟, 超时须覆盖整轮
+_BOARDS_TIMEOUT_S = 1800
+# 历代 fuyao 出厂配方指纹 (仅用于存量迁移识别, 不再作为拉取源)
 _FUYAO_BASE = "https://fuyao.aicubes.cn"
 _FUYAO_CATALOG_PATH = "/api/a-share-index/catalog/ths-index-list"
 _FUYAO_CONSTITUENTS_PATH = "/api/a-share-index/constituents/ths-stock-list"
-# 成分股逐板块拉取: 全量 710 次调用, 8 并发 + 单板块失败重试 1 次 (实测无 429)
-_FUYAO_CONCURRENCY = 8
-_FUYAO_TIMEOUT_S = 20.0
-_FUYAO_BOARD_RETRIES = 1
-# 复用 fuyao 行情插件的凭据 (secrets.json: fuyao_api_key / 环境变量 FUYAO_API_KEY)
-_FUYAO_KEY_REF = "fuyao_api_key"
 
 _PRESET_IDS = ("ext_gn_ths", "ext_hy_ths")
 
@@ -61,16 +59,29 @@ _SEED_MARKER = ".builtin_presets_seeded"
 # 预设定义: 字段结构 + 完整拉取配方
 # ---------------------------------------------------------------------------
 
-def _fuyao_auth() -> dict:
-    """fuyao 鉴权: X-api-key 头, 凭据复用行情插件的 fuyao_api_key。"""
-    return {"type": "header", "header": "X-api-key", "key_ref": _FUYAO_KEY_REF}
+def _boards_pull(board_type: str, value_col: str, separator: str,
+                 schedule_time: str) -> PullConfig:
+    """东财板块采集器拉取配置: 凌晨错峰每日一次 (单轮约 10 分钟)。"""
+    return PullConfig(
+        url="",
+        collector=_BOARDS_COLLECTOR,
+        collector_params={
+            "board_type": board_type,
+            "value_col": value_col,
+            "separator": separator,
+        },
+        timeout_seconds=_BOARDS_TIMEOUT_S,
+        schedule_minutes=1440,
+        schedule_time=schedule_time,
+        enabled=True,
+    )
 
 
 def _concept_preset() -> ExtConfig:
     """扩展概念 (ext_gn_ths)。
 
-    两级拉取: 板块目录 (tag=cn_concept) → 逐板块成分股, 反转为
-    「股票 → 所属概念」, 多个概念以分号拼接。
+    东财概念板块目录 → 逐板块成分股, 反转为「股票 → 所属概念」,
+    多个概念以分号拼接。
     输出 schema: 股票代码 / 股票简称 / 所属概念 / symbol / code
     """
     return ExtConfig(
@@ -84,41 +95,19 @@ def _concept_preset() -> ExtConfig:
             ExtField("股票简称", "string", "股票简称"),
             ExtField("所属概念", "string", "所属概念"),
         ],
-        description="同花顺概念分类 (fuyao 同花顺指数接口; 拉取配方见「拉取」页, 可照抄接自有源)",
+        description="东方财富概念分类 (a-stock-data 免 Key; 每日凌晨自动拉取, 约 10 分钟)",
         symbol_map={"type": "mapped", "col": "股票代码"},
         code_map={"type": "computed", "from": "symbol", "method": "strip_exchange"},
-        pull=PullConfig(
-            url=f"{_FUYAO_BASE}{_FUYAO_CATALOG_PATH}?tag=cn_concept",
-            method="GET",
-            response_path="data.item",
-            auth=_fuyao_auth(),
-            timeout_seconds=int(_FUYAO_TIMEOUT_S),
-            schedule_minutes=1440,
-            enabled=True,
-            fanout={
-                "url": f"{_FUYAO_BASE}{_FUYAO_CONSTITUENTS_PATH}",
-                "param": "thscode",
-                "id_field": "thscode",
-                "label_field": "name",
-                "items_path": "data.item",
-                "member_id_field": "thscode",
-                "member_label_field": "name",
-                "symbol_col": "股票代码",
-                "name_col": "股票简称",
-                "value_col": "所属概念",
-                "separator": ";",
-                "concurrency": _FUYAO_CONCURRENCY,
-                "retries": _FUYAO_BOARD_RETRIES,
-            },
-        ),
+        pull=_boards_pull("concept", "所属概念", ";", "02:10"),
     )
 
 
 def _industry_preset() -> ExtConfig:
     """扩展行业 (ext_hy_ths)。
 
-    fuyao 为扁平板块清单, 无一/二/三级层级路径, 单级粒度。
-    输出 schema: 股票代码 / 股票简称 / 所属同花顺行业 / symbol / code
+    东财行业板块为扁平板块清单, 无一/二/三级层级路径, 单级粒度;
+    一只股票可属多个行业板块, 以分号拼接。
+    输出 schema: 股票代码 / 股票简称 / 所属行业 / symbol / code
     """
     return ExtConfig(
         id="ext_hy_ths",
@@ -129,35 +118,12 @@ def _industry_preset() -> ExtConfig:
             ExtField("code", "string", "代码"),
             ExtField("股票代码", "string", "股票代码"),
             ExtField("股票简称", "string", "股票简称"),
-            ExtField("所属同花顺行业", "string", "所属同花顺行业"),
+            ExtField("所属行业", "string", "所属行业"),
         ],
-        description="同花顺行业分类 (fuyao 同花顺指数接口, 扁平板块无层级; 拉取配方见「拉取」页)",
+        description="东方财富行业分类 (a-stock-data 免 Key, 扁平板块无层级; 每日凌晨自动拉取)",
         symbol_map={"type": "mapped", "col": "股票代码"},
         code_map={"type": "computed", "from": "symbol", "method": "strip_exchange"},
-        pull=PullConfig(
-            url=f"{_FUYAO_BASE}{_FUYAO_CATALOG_PATH}?tag=industry",
-            method="GET",
-            response_path="data.item",
-            auth=_fuyao_auth(),
-            timeout_seconds=int(_FUYAO_TIMEOUT_S),
-            schedule_minutes=1440,
-            enabled=True,
-            fanout={
-                "url": f"{_FUYAO_BASE}{_FUYAO_CONSTITUENTS_PATH}",
-                "param": "thscode",
-                "id_field": "thscode",
-                "label_field": "name",
-                "items_path": "data.item",
-                "member_id_field": "thscode",
-                "member_label_field": "name",
-                "symbol_col": "股票代码",
-                "name_col": "股票简称",
-                "value_col": "所属同花顺行业",
-                "separator": "-",
-                "concurrency": _FUYAO_CONCURRENCY,
-                "retries": _FUYAO_BOARD_RETRIES,
-            },
-        ),
+        pull=_boards_pull("industry", "所属行业", ";", "02:35"),
     )
 
 
@@ -191,6 +157,8 @@ _RETIRED_FACTORY_PULLS: dict[str, tuple[dict, ...]] = {
 _FACTORY_DESC_PREFIXES = (
     "同花顺概念分类",
     "同花顺行业分类",
+    "东方财富概念分类",
+    "东方财富行业分类",
 )
 
 
@@ -204,11 +172,19 @@ def _is_retired_factory_pull(config_id: str, pull: PullConfig | None) -> bool:
     """
     if pull is None:
         return True
+    if getattr(pull, "collector", None):
+        return False  # 已是采集器配方 (当前形态或用户自选), 不碰
     url = (pull.url or "").strip()
     if not url:
         return True   # 空 URL 的空壳配置: 由出厂空壳演进而来, 需补齐
     if pull.fanout:
-        return False  # 已带两级配方 (当前形态或用户自建), 不碰
+        # 上一代出厂配方: fuyao 目录 + 成分 fanout 精确命中才替换为东财采集器;
+        # 用户自建 fanout (URL 不同) 一律不碰
+        fanout_url = str((pull.fanout or {}).get("url") or "")
+        return (
+            url in {r["url"] for r in _RETIRED_FACTORY_PULLS.get(config_id, ())}
+            and fanout_url == f"{_FUYAO_BASE}{_FUYAO_CONSTITUENTS_PATH}"
+        )
     return any(url == retired["url"] for retired in _RETIRED_FACTORY_PULLS.get(config_id, ()))
 
 
@@ -218,7 +194,7 @@ async def ensure_builtin_presets(data_dir: Path) -> None:
     安全保证:
       - 创建仅发生在播种标记缺失时 (全新数据目录, 或老库首次升级到本机制);
         已播种后预设缺失 = 用户删除过, 绝不复活 (用户可能已接自有源,
-        复活会叠加每日 710 次成分股调用)
+        复活会叠加每日上千次成分股调用)
       - 已存在且是用户自定义配置 → 跳过, 绝不覆盖用户数据
       - 仅当 pull 为空 / 命中历代出厂配方指纹时, 用当前完整配方替换
         (配方迁移不受播种标记限制, 存活表的出厂配方升级必须送达)
@@ -243,6 +219,13 @@ async def ensure_builtin_presets(data_dir: Path) -> None:
             if _is_retired_factory_pull(config.id, existing.pull):
                 existing.pull = config.pull
                 changed = True
+                # 换源同步出厂字段 (行业「所属同花顺行业」→「所属行业」);
+                # 仅当现有字段与历代出厂字段集合一致时替换, 用户加过字段不动
+                factory_names = {f.name for f in config.fields}
+                existing_names = {f.name for f in existing.fields}
+                if existing_names in (factory_names,
+                                      (factory_names - {"所属行业"}) | {"所属同花顺行业"}):
+                    existing.fields = config.fields
             if not (existing.description or "").strip() or \
                     (existing.description or "").startswith(_FACTORY_DESC_PREFIXES):
                 if existing.description != config.description:

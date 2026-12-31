@@ -1,7 +1,6 @@
 """内置概念/行业 preset 启动契约。
 
-出厂即带【完整可用的拉取配方】(URL / 鉴权 / 两级请求 fanout), 不是空壳 —
-「数据」页展开表 → 拉取 就能看到一份真实可跑的配方, 供接入自有源照抄。
+出厂即带【完整可用的拉取配方】(东财板块采集器 a_stock_data.boards, 免 Key), 不是空壳。
 
 ensure_builtin_presets 的契约:
   - 只创建/补齐 config.json, 不拉取数据 (数据由调度器或用户手动触发)
@@ -27,27 +26,24 @@ _PRESET_IDS = ("ext_gn_ths", "ext_hy_ths")
 
 
 def test_builtin_presets_ship_with_complete_pull() -> None:
-    """出厂 preset 自带完整拉取配方: URL / 鉴权 / 两级请求一应俱全。"""
-    for preset in (_concept_preset(), _industry_preset()):
+    """出厂 preset 自带完整拉取配方: 东财采集器 + 参数 + 凌晨错峰调度。"""
+    for preset, board_type, value_col in (
+        (_concept_preset(), "concept", "所属概念"),
+        (_industry_preset(), "industry", "所属行业"),
+    ):
         pull = preset.pull
         assert pull is not None, f"{preset.id} 出厂未带拉取配方"
-        assert pull.url.startswith("https://"), f"{preset.id} 缺少第一级 URL"
-        assert pull.response_path, f"{preset.id} 缺少响应路径"
-        assert pull.auth and pull.auth.get("type") == "header", f"{preset.id} 缺少鉴权配置"
-        # 凭据复用 fuyao 行情插件, 用户只需在一处填 Key
-        assert pull.auth.get("key_ref") == "fuyao_api_key", f"{preset.id} 未复用 fuyao 凭据"
-
-        fanout = pull.fanout
-        assert fanout, f"{preset.id} 缺少两级拉取配方"
-        assert fanout["url"].startswith("https://"), f"{preset.id} fanout 缺少第二级 URL"
-        for key in ("param", "id_field", "member_id_field",
-                    "symbol_col", "name_col", "value_col"):
-            assert fanout.get(key), f"{preset.id} fanout 缺少 {key}"
-        assert fanout.get("separator"), f"{preset.id} fanout 缺少拼接符"
+        assert pull.collector == "a_stock_data.boards", f"{preset.id} 未走东财采集器"
+        assert pull.collector_params == {
+            "board_type": board_type, "value_col": value_col, "separator": ";",
+        }
+        assert pull.schedule_time in ("02:10", "02:35"), f"{preset.id} 未凌晨错峰"
+        assert pull.timeout_seconds >= 1200, f"{preset.id} 超时覆盖不了整轮拉取"
+        assert value_col in {f.name for f in preset.fields}
 
 
 def test_ensure_builtin_presets_writes_complete_configs(tmp_path: Path) -> None:
-    """全新数据目录: 启动即落完整配方, 两张表都带 fanout。"""
+    """全新数据目录: 启动即落完整配方, 两张表都带采集器。"""
     asyncio.run(ensure_builtin_presets(tmp_path))
 
     store = ExtConfigStore(tmp_path)
@@ -55,8 +51,7 @@ def test_ensure_builtin_presets_writes_complete_configs(tmp_path: Path) -> None:
         config = store.get(cid)
         assert config is not None, f"{cid} 配置未创建"
         assert config.pull is not None, f"{cid} 出厂配方未写入"
-        assert config.pull.url, f"{cid} 第一级 URL 为空"
-        assert config.pull.fanout, f"{cid} 两级配方未写入"
+        assert config.pull.collector == "a_stock_data.boards", f"{cid} 采集器未写入"
 
 
 # ------------------------------------------------------- 只播种一次 (不复活)
@@ -112,7 +107,7 @@ def test_ensure_builtin_presets_fills_empty_shell(tmp_path: Path) -> None:
 
     refreshed = ExtConfigStore(tmp_path).get("ext_gn_ths")
     assert refreshed is not None and refreshed.pull is not None
-    assert refreshed.pull.fanout, "空壳配置未被补齐为完整配方"
+    assert refreshed.pull.collector == "a_stock_data.boards", "空壳配置未被补齐"
 
 
 def test_ensure_builtin_presets_keeps_custom_user_pull(tmp_path: Path) -> None:
@@ -136,7 +131,7 @@ def test_ensure_builtin_presets_keeps_custom_user_pull(tmp_path: Path) -> None:
 
 
 def test_ensure_builtin_presets_replaces_retired_factory_pulls(tmp_path: Path) -> None:
-    """pull.url 命中历代废弃出厂值 → 替换为带 fanout 的当前配方。"""
+    """pull.url 命中历代废弃出厂值 → 替换为东财采集器当前配方。"""
     asyncio.run(ensure_builtin_presets(tmp_path))
     store = ExtConfigStore(tmp_path)
 
@@ -151,8 +146,8 @@ def test_ensure_builtin_presets_replaces_retired_factory_pulls(tmp_path: Path) -
 
             refreshed = ExtConfigStore(tmp_path).get(cid)
             assert refreshed is not None and refreshed.pull is not None
-            assert refreshed.pull.fanout, (
-                f"{cid} 旧出厂配方 {retired['url']} 未替换为带 fanout 的当前配方"
+            assert refreshed.pull.collector == "a_stock_data.boards", (
+                f"{cid} 旧出厂配方 {retired['url']} 未替换为东财采集器配方"
             )
 
 
