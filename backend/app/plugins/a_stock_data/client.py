@@ -10,6 +10,10 @@
   - 东财 push2 clist 全市场快照/名单: 有风控会封 IP, 必须串行限流(≥1s/请求);
     push2 不通时换 push2delay(同一接口, 行情延迟约 15 分钟)。
   - 新浪 hfq 复权因子序列 / 财报三表(CompanyFinanceService.getFinanceReport2022)。
+  - 新浪板块目录/成分(vip.stock.finance.sina.com.cn): 概念 gn_ 节点 / 行业
+    new_ 节点, Market_Center.getHQNodeData 分页成分; 覆盖明显小于东财
+    (2026-12-31 实测目录: 概念 172 / 行业 49, 东财约 576 / 495),
+    只作东财封 IP 时的兜底源。
 
 本层只做传输、限流、缓存与原始结构解包; 单位/字段映射在 provider 层完成。
 所有请求串行(单锁), 不并发打上游。
@@ -41,6 +45,16 @@ _HOST_COOLDOWN_S = 120.0
 # 分组最小请求间隔: 东财防封 ≥1s; 腾讯/新浪克制串行
 _MIN_INTERVAL_S = {"eastmoney": 1.0, "tencent": 0.12, "sina": 0.3}
 _EM_MAX_PAGES = 100
+# 新浪板块目录: 概念 gn_ 前缀节点 / 行业 new_ 前缀节点 (GBK var 赋值 JSON)
+_SINA_BOARD_CATALOG = {
+    "concept": (
+        "https://vip.stock.finance.sina.com.cn/q/view/newFLJK.php",
+        {"param": "class"},
+    ),
+    "industry": ("https://vip.stock.finance.sina.com.cn/q/view/newSinaHy.php", None),
+}
+_SINA_BOARD_PAGE_SIZE = 100
+_SINA_BOARD_MAX_PAGES = 50
 _DAY_SPAN_DAYS = 700  # 腾讯日K单段 <640 根
 
 
@@ -330,3 +344,73 @@ class AStockDataClient:
             return rows
 
         return self._cached(f"fin:{prefixed}:{source}:{num}", 3600.0, fetch)
+
+    # ---- 新浪板块目录 / 成分(东财封 IP 时兜底, 覆盖小于东财) ----
+    def sina_board_catalog(self, board_type: str) -> list[tuple[str, str, int]]:
+        """新浪板块目录 [(node, 板块名, 成分计数)]。
+
+        响应为 GBK 的 ``var S_Finance_bankuai_* = {"gn_hwqc":"gn_hwqc,华为汽车,97,..."}``,
+        值逗号分隔: 节点,名称,成分计数,其后为行情字段不用。
+        """
+        url, params = _SINA_BOARD_CATALOG[board_type]
+        resp = self._get(
+            "sina", url, params=params,
+            referer="https://vip.stock.finance.sina.com.cn/",
+        )
+        text = resp.content.decode("gbk", "replace")
+        start, end = text.find("{"), text.rfind("}")
+        if start < 0 or end <= start:
+            raise AStockDataError(f"新浪板块目录响应无 JSON({board_type})")
+        try:
+            data = json.loads(text[start:end + 1])
+        except ValueError as e:
+            raise AStockDataError(f"新浪板块目录 JSON 解析失败({board_type})") from e
+        if not isinstance(data, dict) or not data:
+            raise AStockDataError(f"新浪板块目录为空({board_type})")
+        out: list[tuple[str, str, int]] = []
+        for node, raw in data.items():
+            parts = str(raw).split(",")
+            if len(parts) < 3 or not parts[1].strip():
+                continue
+            try:
+                count = int(parts[2])
+            except ValueError:
+                count = 0
+            out.append((str(node).strip(), parts[1].strip(), count))
+        if not out:
+            raise AStockDataError(f"新浪板块目录无可用条目({board_type})")
+        return out
+
+    def sina_board_members(self, node: str, expected: int = 0) -> list[dict]:
+        """新浪板块成分原始行 [{symbol: sh600519, code, name, ...}], 分页拉全。
+
+        expected 为目录成分计数, 拉满即停; 计数不可靠时以短页/空页收尾,
+        页数封顶防接口异常时无限翻页。
+        """
+        rows: list[dict] = []
+        for page in range(1, _SINA_BOARD_MAX_PAGES + 1):
+            resp = self._get(
+                "sina",
+                "https://vip.stock.finance.sina.com.cn/quotes_service/api/"
+                "json_v2.php/Market_Center.getHQNodeData",
+                params={
+                    "page": page, "num": _SINA_BOARD_PAGE_SIZE,
+                    "sort": "symbol", "asc": 1, "node": node,
+                    "symbol": "", "_s_r_a": "page",
+                },
+                referer="https://vip.stock.finance.sina.com.cn/",
+            )
+            try:
+                payload = resp.json()
+            except ValueError as e:
+                raise AStockDataError(f"新浪板块成分非 JSON(node={node})") from e
+            if not isinstance(payload, list):
+                raise AStockDataError(
+                    f"新浪板块成分返回异常(node={node}): {str(payload)[:120]}"
+                )
+            rows.extend(r for r in payload if isinstance(r, dict))
+            if len(payload) < _SINA_BOARD_PAGE_SIZE:
+                break
+            if expected and len(rows) >= expected:
+                break
+        return rows
