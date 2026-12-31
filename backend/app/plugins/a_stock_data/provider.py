@@ -712,10 +712,17 @@ class AStockDataProvider:
 
     # ---- instruments ----
     def get_instruments(self, asset_type: str = "stock") -> list[dict]:
-        """东财名单(沪深京三市一次返回)。失败抛错, 上层重试并保留原名单。"""
+        """名单: 东财沪深京三市一次返回为主; 东财失败/熔断时降级新浪全 A
+        名单 (腾讯榜单总数不全且无北交所, 不可用)。两源都失败才抛错,
+        上层重试并保留原名单。新浪行无涨跌停价 (恒空, 下游按规则推导),
+        股本由市值(万元)/最新价反推。"""
         if asset_type != "stock":
             return []
-        rows = self._get_client().eastmoney_clist(_EM_FS_ALL, _EM_INSTRUMENT_FIELDS)
+        try:
+            rows = self._get_client().eastmoney_clist(_EM_FS_ALL, _EM_INSTRUMENT_FIELDS)
+        except AStockDataError as e:
+            logger.warning("东财名单失败, 降级新浪全 A 名单: %s", e)
+            return self._sina_instruments()
         out: list[dict] = []
         for row in rows:
             rec = _em_record({**row, "f2": None}, 0)
@@ -741,6 +748,42 @@ class AStockDataProvider:
             })
         if out:
             self._universe = [r["symbol"] for r in out]
+        return out
+
+    def _sina_instruments(self) -> list[dict]:
+        out: list[dict] = []
+        for row in self._get_client().sina_instruments():
+            prefixed = str(row.get("symbol") or "")
+            code = str(row.get("code") or "")
+            market = prefixed[:2].upper()
+            if market not in ("SH", "SZ", "BJ") or len(code) != 6 or not code.isdigit():
+                continue
+            price = _to_float(row.get("trade"))
+            # mktcap/nmc 单位万元 → 股本 = 市值(元)/最新价; 停牌价为昨收口径
+            def shares(cap_wan, _price=price) -> float | None:
+                cap = _to_float(cap_wan)
+                return cap * 10_000 / _price if cap and _price else None
+
+            out.append({
+                "symbol": f"{code}.{market}",
+                "name": row.get("name") or None,
+                "code": code,
+                "exchange": market,
+                "region": "CN",
+                "type": "stock",
+                "ext": {
+                    "listing_date": None,
+                    "total_shares": shares(row.get("mktcap")),
+                    "float_shares": shares(row.get("nmc")),
+                    "tick_size": 0.01,
+                    "limit_up": None,
+                    "limit_down": None,
+                },
+            })
+        if not out:
+            raise AStockDataError("新浪名单降级无有效行")
+        self._universe = [r["symbol"] for r in out]
+        logger.warning("名单已降级新浪: %d 只 (涨跌停价缺失)", len(out))
         return out
 
     # ---- 设置页试拉 ----

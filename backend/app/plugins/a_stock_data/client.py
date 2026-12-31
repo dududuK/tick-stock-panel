@@ -11,7 +11,9 @@
     300 次/5 分钟), 进程级共享限流 2.0s+0.1~0.5s 抖动/请求、5 分钟窗口
     上限 150 次、连续失败 5 次或 403 熔断冷却 30 分钟; push2 不通时换
     push2delay(同一接口, 行情延迟约 15 分钟), 熔断期两域名都不再打。
-  - 新浪 hfq 复权因子序列 / 财报三表(CompanyFinanceService.getFinanceReport2022)。
+  - 新浪 hfq 复权因子序列 / 财报三表(CompanyFinanceService.getFinanceReport2022);
+    Market_Center.getHQNodeData node=hs_a 全 A 名单(沪深京, symbol 排序分页),
+    仅作东财名单被封时的降级(腾讯榜单 aStock 总数不全且无北交所, 不可用)。
 
 本层只做传输、限流、缓存与原始结构解包; 单位/字段映射在 provider 层完成。
 所有请求串行(单锁), 不并发打上游。
@@ -439,3 +441,41 @@ class AStockDataClient:
             return rows
 
         return self._cached(f"fin:{prefixed}:{source}:{num}", 3600.0, fetch)
+
+    def sina_instruments(self, page_size: int = 100) -> list[dict]:
+        """新浪全 A 名单原始行 (node=hs_a, 含北交所, symbol 升序分页)。
+
+        仅东财名单失败时降级调用; 串行限流 (sina 组 0.3s/页, 全量约 56 页)。
+        行字段: symbol(如 bj920000)/code/name/trade/mktcap/nmc(万元)。
+        """
+        rows: list[dict] = []
+        seen: set[str] = set()
+        for page in range(1, 200):
+            resp = self._get(
+                "sina",
+                "https://vip.stock.finance.sina.com.cn/quotes_service/api/"
+                "json_v2.php/Market_Center.getHQNodeData",
+                params={
+                    "page": page, "num": page_size, "sort": "symbol",
+                    "asc": "1", "node": "hs_a", "symbol": "",
+                },
+                referer="https://finance.sina.com.cn/",
+            )
+            try:
+                payload = resp.json()
+            except ValueError as e:
+                raise AStockDataError("新浪名单非 JSON 响应") from e
+            if not isinstance(payload, list):
+                raise AStockDataError(f"新浪名单返回异常: {str(payload)[:120]}")
+            if not payload:
+                break
+            for row in payload:
+                sym = str(row.get("symbol") or "")
+                if sym and sym not in seen:
+                    seen.add(sym)
+                    rows.append(row)
+            if len(payload) < page_size:
+                break
+        if not rows:
+            raise AStockDataError("新浪名单无数据")
+        return rows

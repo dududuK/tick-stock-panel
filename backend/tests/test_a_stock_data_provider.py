@@ -84,6 +84,18 @@ class _FakeClient:
              "f51": 136.94, "f52": 73.74, "f84": 118672583, "f85": 55465106},
         ]
 
+    def sina_instruments(self, page_size=100):
+        self.calls.append("sina_instruments")
+        self._maybe_raise()
+        return [
+            {"symbol": "bj920000", "code": "920000", "name": "安徽凤凰",
+             "trade": "8.890", "mktcap": 81503.52, "nmc": 51200.999325},
+            {"symbol": "sh600519", "code": "600519", "name": "贵州茅台",
+             "trade": "1568.00", "mktcap": 196976000.0, "nmc": 196976000.0},
+            {"symbol": "sz000001", "code": "000001", "name": "平安银行",
+             "trade": "11.00", "mktcap": 21346000.0, "nmc": 21346000.0},
+        ]
+
     def sina_hfq_factors(self, prefixed):
         self.calls.append(f"hfq:{prefixed}")
         self._maybe_raise()
@@ -268,6 +280,20 @@ def test_instruments_three_markets_shape():
     assert items[0]["ext"]["total_shares"] == 1256197800
     assert items[0]["ext"]["limit_up"] == 1685.2
     assert provider.get_instruments("etf") == []
+
+
+def test_instruments_fallback_sina_when_eastmoney_down():
+    provider = _provider()
+    provider._client.eastmoney_clist = lambda *a, **k: (_ for _ in ()).throw(
+        AStockDataError("eastmoney HTTP 502")
+    )
+    items = provider.get_instruments("stock")
+    assert {i["symbol"] for i in items} == {"920000.BJ", "600519.SH", "000001.SZ"}
+    bj = next(i for i in items if i["symbol"] == "920000.BJ")
+    # 股本 = 市值(万元)*1e4/最新价
+    assert bj["ext"]["total_shares"] == pytest.approx(81503.52 * 1e4 / 8.89)
+    assert bj["ext"]["limit_up"] is None  # 新浪无涨跌停价不伪造
+    assert "sina_instruments" in provider._client.calls
 
 
 # ---- test_dataset ----
