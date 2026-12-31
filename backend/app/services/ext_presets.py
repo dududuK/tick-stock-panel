@@ -21,8 +21,7 @@
   - 板块成分: 东财 clist fs=b:BKxxxx (逐板块, 串行限流 ≥1s/请求)
   由扩展采集器 a_stock_data.boards 执行 (backend/app/custom/a_stock_data_boards.py),
   反转为「股票 → 板块名清单」。全量约 500-600 板块/表, 单轮约 10 分钟,
-  schedule_time 凌晨错峰每日一次; 东财整轮失败 (封 IP 等) 自动切新浪兜底
-  (覆盖较小: 概念约 172 / 行业约 49), 两源都失败才整轮放弃保留旧快照。
+  schedule_time 凌晨错峰每日一次; 失败占比过高整轮放弃, 保留旧快照。
 
 接入点: app.main.lifespan → ensure_builtin_presets(store.data_dir)
 """
@@ -96,7 +95,7 @@ def _concept_preset() -> ExtConfig:
             ExtField("股票简称", "string", "股票简称"),
             ExtField("所属概念", "string", "所属概念"),
         ],
-        description="东方财富概念分类 (a-stock-data 免 Key; 每日凌晨自动拉取, 约 10 分钟; 东财封 IP 时新浪兜底, 覆盖较小)",
+        description="东方财富概念分类 (a-stock-data 免 Key; 每日凌晨自动拉取, 约 10 分钟)",
         symbol_map={"type": "mapped", "col": "股票代码"},
         code_map={"type": "computed", "from": "symbol", "method": "strip_exchange"},
         pull=_boards_pull("concept", "所属概念", ";", "02:10"),
@@ -121,7 +120,7 @@ def _industry_preset() -> ExtConfig:
             ExtField("股票简称", "string", "股票简称"),
             ExtField("所属行业", "string", "所属行业"),
         ],
-        description="东方财富行业分类 (a-stock-data 免 Key, 扁平板块无层级; 每日凌晨自动拉取; 东财封 IP 时新浪兜底, 覆盖较小)",
+        description="东方财富行业分类 (a-stock-data 免 Key, 扁平板块无层级; 每日凌晨自动拉取)",
         symbol_map={"type": "mapped", "col": "股票代码"},
         code_map={"type": "computed", "from": "symbol", "method": "strip_exchange"},
         pull=_boards_pull("industry", "所属行业", ";", "02:35"),
