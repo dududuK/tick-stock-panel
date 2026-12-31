@@ -18,9 +18,9 @@
 
 数据来源 (概念/行业共用东方财富板块接口, a-stock-data 免 Key):
   - 板块清单: 东财 clist fs=m:90+t:3 (概念) / m:90+t:2 (行业)
-  - 板块成分: 东财 clist fs=b:BKxxxx (逐板块, 串行限流 ≥1s/请求)
+  - 板块成分: 东财 clist fs=b:BKxxxx (逐板块, 共享限流 2.0s+抖动/请求)
   由扩展采集器 a_stock_data.boards 执行 (backend/app/custom/a_stock_data_boards.py),
-  反转为「股票 → 板块名清单」。全量约 500-600 板块/表, 单轮约 10 分钟,
+  反转为「股票 → 板块名清单」。全量约 500-600 板块/表, 单轮约 20 分钟,
   schedule_time 凌晨错峰每日一次; 失败占比过高整轮放弃, 保留旧快照。
 
 接入点: app.main.lifespan → ensure_builtin_presets(store.data_dir)
@@ -42,7 +42,7 @@ logger = logging.getLogger(__name__)
 
 # 东财板块采集器 (a-stock-data 免 Key; 见 custom/a_stock_data_boards.py)
 _BOARDS_COLLECTOR = "a_stock_data.boards"
-# 单轮约 500-600 板块串行限流约 10 分钟, 超时须覆盖整轮
+# 单轮约 500-600 板块串行限流 (2.0s+抖动) 约 20 分钟, 超时须覆盖整轮
 _BOARDS_TIMEOUT_S = 1800
 # 历代 fuyao 出厂配方指纹 (仅用于存量迁移识别, 不再作为拉取源)
 _FUYAO_BASE = "https://fuyao.aicubes.cn"
@@ -50,6 +50,9 @@ _FUYAO_CATALOG_PATH = "/api/a-share-index/catalog/ths-index-list"
 _FUYAO_CONSTITUENTS_PATH = "/api/a-share-index/constituents/ths-stock-list"
 
 _PRESET_IDS = ("ext_gn_ths", "ext_hy_ths")
+# 历代出厂调度时刻 (限流降速后概念轮约 20 分钟, 行业 02:35→02:45 防重叠);
+# 存量配置精确命中出厂配方+旧时刻才迁移, 用户改过时刻的一律不碰
+_RETIRED_FACTORY_SCHEDULE = {"ext_hy_ths": "02:35"}
 
 # 播种标记: 出厂预设只在标记缺失 (首次安装/老库首次升级到播种机制) 时创建。
 _SEED_MARKER = ".builtin_presets_seeded"
@@ -61,7 +64,7 @@ _SEED_MARKER = ".builtin_presets_seeded"
 
 def _boards_pull(board_type: str, value_col: str, separator: str,
                  schedule_time: str) -> PullConfig:
-    """东财板块采集器拉取配置: 凌晨错峰每日一次 (单轮约 10 分钟)。"""
+    """东财板块采集器拉取配置: 凌晨错峰每日一次 (单轮约 20 分钟)。"""
     return PullConfig(
         url="",
         collector=_BOARDS_COLLECTOR,
@@ -95,7 +98,7 @@ def _concept_preset() -> ExtConfig:
             ExtField("股票简称", "string", "股票简称"),
             ExtField("所属概念", "string", "所属概念"),
         ],
-        description="东方财富概念分类 (a-stock-data 免 Key; 每日凌晨自动拉取, 约 10 分钟)",
+        description="东方财富概念分类 (a-stock-data 免 Key; 每日凌晨自动拉取, 约 20 分钟)",
         symbol_map={"type": "mapped", "col": "股票代码"},
         code_map={"type": "computed", "from": "symbol", "method": "strip_exchange"},
         pull=_boards_pull("concept", "所属概念", ";", "02:10"),
@@ -123,7 +126,7 @@ def _industry_preset() -> ExtConfig:
         description="东方财富行业分类 (a-stock-data 免 Key, 扁平板块无层级; 每日凌晨自动拉取)",
         symbol_map={"type": "mapped", "col": "股票代码"},
         code_map={"type": "computed", "from": "symbol", "method": "strip_exchange"},
-        pull=_boards_pull("industry", "所属行业", ";", "02:35"),
+        pull=_boards_pull("industry", "所属行业", ";", "02:45"),
     )
 
 
@@ -216,6 +219,16 @@ async def ensure_builtin_presets(data_dir: Path) -> None:
                 continue  # 已播种后缺失 = 用户删除过, 不复活
 
             changed = False
+            if (
+                existing.pull is not None
+                and existing.pull.collector == _BOARDS_COLLECTOR
+                and config.pull is not None
+                and existing.pull.collector_params == config.pull.collector_params
+                and existing.pull.schedule_time
+                == _RETIRED_FACTORY_SCHEDULE.get(config.id)
+            ):
+                existing.pull.schedule_time = config.pull.schedule_time
+                changed = True
             if _is_retired_factory_pull(config.id, existing.pull):
                 existing.pull = config.pull
                 changed = True

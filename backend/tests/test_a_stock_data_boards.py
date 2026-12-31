@@ -7,7 +7,7 @@ from pathlib import Path
 import pytest
 
 from app.custom.a_stock_data_boards import collect_boards
-from app.plugins.a_stock_data.client import AStockDataError
+from app.plugins.a_stock_data.client import AStockDataError, EastmoneyCooldownError
 from app.services.ext_data import ExtConfigStore, ExtField, PullConfig
 from app.services.ext_presets import ensure_builtin_presets
 
@@ -135,3 +135,41 @@ def test_custom_fanout_recipe_is_not_migrated(tmp_path: Path):
     assert refreshed is not None and refreshed.pull is not None
     assert refreshed.pull.url == "https://example.com/catalog"
     assert refreshed.pull.collector is None
+
+
+def test_collect_boards_circuit_break_aborts_round_immediately():
+    """熔断冷却: 整轮立即中止保旧快照, 不再逐个板块试探已封 IP。"""
+    catalog = [{"f12": f"BK{i:04d}", "f13": 1, "f14": f"板块{i}"} for i in range(20)]
+
+    class _CooldownClient(_FakeClient):
+        def eastmoney_clist(self, fs, fields, page_size=500):
+            self.calls.append(fs)
+            if fs.startswith("m:90"):
+                return self.catalog
+            raise EastmoneyCooldownError("东财接口熔断冷却中, 约 30 分钟后可重试")
+
+    client = _CooldownClient(catalog, {})
+    with pytest.raises(EastmoneyCooldownError, match="熔断中止"):
+        collect_boards(client, "concept", "所属概念", ";")
+    assert client.calls == ["m:90+t:3", "b:BK0000"]  # 第一个板块即中止
+
+
+def test_industry_factory_schedule_migrates_0235_to_0245(tmp_path: Path):
+    """存量出厂行业调度 02:35 → 02:45 (防与降速后概念轮重叠); 用户改过的不碰。"""
+    asyncio.run(ensure_builtin_presets(tmp_path))
+    store = ExtConfigStore(tmp_path)
+    config = store.get("ext_hy_ths")
+    assert config is not None and config.pull is not None
+    config.pull.schedule_time = "02:35"
+    store.upsert(config)
+    asyncio.run(ensure_builtin_presets(tmp_path))
+    refreshed = ExtConfigStore(tmp_path).get("ext_hy_ths")
+    assert refreshed is not None and refreshed.pull is not None
+    assert refreshed.pull.schedule_time == "02:45"
+
+    refreshed.pull.schedule_time = "03:00"  # 用户自定义时刻
+    store.upsert(refreshed)
+    asyncio.run(ensure_builtin_presets(tmp_path))
+    again = ExtConfigStore(tmp_path).get("ext_hy_ths")
+    assert again is not None and again.pull is not None
+    assert again.pull.schedule_time == "03:00"

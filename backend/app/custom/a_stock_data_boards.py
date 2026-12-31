@@ -5,10 +5,11 @@
 (fs=b:BKxxxx) → 反转为「股票 → 所属板块清单」, 与原 fuyao 同花顺
 fanout 配方产出行结构一致, 下游概念分析/板块轮动零改动。
 
-东财有风控会封 IP: 复用 a-stock-data 客户端的串行限流 (≥1s/请求)
-与 push2delay 降级; 全量约 500-600 个板块, 单表一轮约 10 分钟,
-由预设 schedule_time 凌晨错峰每日一次。单板块失败记 partial 继续;
-失败占比过高则整轮抛错不写盘, 保留旧快照不被残缺数据覆盖。
+东财有风控会封 IP: 复用 a-stock-data 客户端的进程级共享限流门
+(2.0s+0.1~0.5s 抖动/请求、5 分钟上限 150 次) 与 push2delay 降级;
+全量约 500-600 个板块, 单表一轮约 20 分钟, 由预设 schedule_time
+凌晨错峰每日一次。单板块失败记 partial 继续; 连续失败熔断则整轮
+立即中止, 失败占比过高同样整轮抛错不写盘, 保留旧快照。
 """
 from __future__ import annotations
 
@@ -22,7 +23,11 @@ from app.extensions import (
     ExtCollectorContext,
     ExtCollectorResult,
 )
-from app.plugins.a_stock_data.client import AStockDataClient, AStockDataError
+from app.plugins.a_stock_data.client import (
+    AStockDataClient,
+    AStockDataError,
+    EastmoneyCooldownError,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -66,6 +71,11 @@ def collect_boards(client: AStockDataClient, board_type: str,
     for bk, name in boards:
         try:
             members = client.eastmoney_clist(f"b:{bk}", _FIELDS)
+        except EastmoneyCooldownError as e:
+            # 熔断: 立即整轮中止保旧快照, 不再逐个板块试探已封 IP
+            raise EastmoneyCooldownError(
+                f"东财板块拉取熔断中止, 保留旧快照; {e}"
+            ) from e
         except AStockDataError as e:
             failed.append(f"{name}({bk}): {e}")
             continue
@@ -102,7 +112,7 @@ def collect_boards(client: AStockDataClient, board_type: str,
 
 class AStockDataBoardsCollector(ExtCollector):
     label = "东财概念/行业板块 (a-stock-data)"
-    description = "东方财富概念/行业板块成分 (免 Key, 串行限流, 单轮约 10 分钟)"
+    description = "东方财富概念/行业板块成分 (免 Key, 串行限流, 单轮约 20 分钟)"
     default_mode = "snapshot"
     default_fields = (
         {"name": "股票代码", "dtype": "string", "label": "股票代码"},

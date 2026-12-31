@@ -7,8 +7,10 @@
   - 腾讯 ifzq K 线: 日/周/月 fqkline(adjust='' 不复权), 分钟 mkline(m1/m5/m15/m30/m60,
     最近 ≤320 根, 不复权); 三个入口同一后端、限流独立, 空响应/异常冷却 120s 换入口。
     K 线无成交额; volume 科创板为股、其余为手。北交所不支持(只返回最新 1 根日线)。
-  - 东财 push2 clist 全市场快照/名单: 有风控会封 IP, 必须串行限流(≥1s/请求);
-    push2 不通时换 push2delay(同一接口, 行情延迟约 15 分钟)。
+  - 东财 push2 clist 全市场快照/名单/板块: 有风控会封 IP (实测红线约
+    300 次/5 分钟), 进程级共享限流 2.0s+0.1~0.5s 抖动/请求、5 分钟窗口
+    上限 150 次、连续失败 5 次或 403 熔断冷却 30 分钟; push2 不通时换
+    push2delay(同一接口, 行情延迟约 15 分钟), 熔断期两域名都不再打。
   - 新浪 hfq 复权因子序列 / 财报三表(CompanyFinanceService.getFinanceReport2022)。
 
 本层只做传输、限流、缓存与原始结构解包; 单位/字段映射在 provider 层完成。
@@ -19,9 +21,12 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
+import random
 import threading
 import time
+from collections import deque
 from datetime import date, timedelta
 
 import httpx
@@ -38,14 +43,97 @@ _TENCENT_KLINE_HOSTS = (
     "https://ifzq.gtimg.cn",
 )
 _HOST_COOLDOWN_S = 120.0
-# 分组最小请求间隔: 东财防封 ≥1s; 腾讯/新浪克制串行
-_MIN_INTERVAL_S = {"eastmoney": 1.0, "tencent": 0.12, "sina": 0.3}
+# 腾讯/新浪最小请求间隔 (克制串行); 东财走下方进程级共享门
+_MIN_INTERVAL_S = {"tencent": 0.12, "sina": 0.3}
+# 东财防封 (上游实测红线约 300 次/5 分钟; 旧设置 1.0s 无抖动正好贴线被封):
+# 间隔 2.0s + 0.1~0.5s 抖动 (平均约 2.3s, 约 130 次/5 分钟), 窗口硬上限
+# 150 次/5 分钟兜底, 连续失败 5 次或 403 熔断冷却 30 分钟 (盲目重试延长封禁)
+_EM_MIN_INTERVAL_S = 2.0
+_EM_JITTER_S = (0.1, 0.5)
+_EM_WINDOW_S = 300.0
+_EM_WINDOW_MAX = 150
+_EM_FAIL_THRESHOLD = 5
+_EM_COOLDOWN_S = 1800.0
 _EM_MAX_PAGES = 100
 _DAY_SPAN_DAYS = 700  # 腾讯日K单段 <640 根
 
 
 class AStockDataError(RuntimeError):
     """上游请求/结构失败。provider 按数据集契约决定软失败或上抛。"""
+
+
+class EastmoneyCooldownError(AStockDataError):
+    """东财熔断冷却中: 本地直接拒绝, 不发请求 (手动拉取同样受约束)。"""
+
+
+class _EastmoneyGate:
+    """东财进程级共享限流门: 板块采集与实时 provider、概念与行业共用一门,
+    避免多客户端各自限流叠加越过风控红线。acquire 在锁内等待并记账,
+    HTTP 本身在锁外执行; 间隔按 acquire 放行时刻计。"""
+
+    def __init__(self, now=time.monotonic, sleep=time.sleep,
+                 uniform=random.uniform) -> None:
+        self._now = now
+        self._sleep = sleep
+        self._uniform = uniform
+        self._lock = threading.Lock()
+        self._last_at: float | None = None
+        self._stamps: deque[float] = deque()
+        self._failures = 0
+        self._cooldown_until = 0.0
+
+    def acquire(self) -> None:
+        with self._lock:
+            next_allowed = (
+                self._last_at + _EM_MIN_INTERVAL_S + self._uniform(*_EM_JITTER_S)
+                if self._last_at is not None else 0.0
+            )
+            while True:
+                now = self._now()
+                if self._cooldown_until > now:
+                    remain_min = math.ceil((self._cooldown_until - now) / 60)
+                    raise EastmoneyCooldownError(
+                        f"东财接口熔断冷却中, 约 {remain_min} 分钟后可重试"
+                        " (连续失败/403 触发, 冷却内不发请求以免延长封禁)"
+                    )
+                while self._stamps and self._stamps[0] <= now - _EM_WINDOW_S:
+                    self._stamps.popleft()
+                wait = next_allowed - now
+                if len(self._stamps) >= _EM_WINDOW_MAX:
+                    wait = max(wait, self._stamps[0] + _EM_WINDOW_S - now)
+                if wait <= 0:
+                    break
+                self._sleep(wait)
+            stamp = self._now()
+            self._last_at = stamp
+            self._stamps.append(stamp)
+
+    def record_success(self) -> None:
+        with self._lock:
+            self._failures = 0
+
+    def record_failure(self, status: int | None = None) -> None:
+        with self._lock:
+            self._failures += 1
+            if status == 403 or self._failures >= _EM_FAIL_THRESHOLD:
+                self._cooldown_until = self._now() + _EM_COOLDOWN_S
+                self._failures = 0
+                logger.warning(
+                    "东财接口熔断: %s, 冷却 %.0f 分钟内不再发请求",
+                    "HTTP 403" if status == 403 else "连续失败达阈值",
+                    _EM_COOLDOWN_S / 60,
+                )
+
+    def reset(self) -> None:
+        """测试隔离用: 清空限流/熔断状态。"""
+        with self._lock:
+            self._last_at = None
+            self._stamps.clear()
+            self._failures = 0
+            self._cooldown_until = 0.0
+
+
+_EM_GATE = _EastmoneyGate()
 
 
 class AStockDataClient:
@@ -85,23 +173,38 @@ class AStockDataClient:
     def _get(self, group: str, url: str, *, params: dict | None = None,
              referer: str | None = None) -> httpx.Response:
         with self._lock:
-            self._throttle(group)
             headers = {"Referer": referer} if referer else None
-            try:
-                resp = self._http.get(url, params=params, headers=headers)
-            except (httpx.ConnectTimeout, httpx.ConnectError):
-                time.sleep(1.0)  # 上游偶发连接超时: 串行重试一次, 不并发不连打
+            for attempt in (0, 1):
+                # 东财走进程级共享门 (间隔+抖动+窗口+熔断); 重试同样过门记账,
+                # 熔断期 EastmoneyCooldownError 直接上抛不发请求
+                if group == "eastmoney":
+                    _EM_GATE.acquire()
+                else:
+                    self._throttle(group)
                 try:
                     resp = self._http.get(url, params=params, headers=headers)
-                except httpx.HTTPError as e:
+                except (httpx.ConnectTimeout, httpx.ConnectError) as e:
+                    if attempt == 0:
+                        time.sleep(1.0)  # 上游偶发连接超时: 串行重试一次
+                        continue
+                    if group == "eastmoney":
+                        _EM_GATE.record_failure()
                     raise AStockDataError(
                         f"{group} 请求失败 {url}: {type(e).__name__}"
                     ) from e
-            except httpx.HTTPError as e:
-                raise AStockDataError(f"{group} 请求失败 {url}: {type(e).__name__}") from e
-            if resp.status_code != 200:
-                raise AStockDataError(f"{group} HTTP {resp.status_code} {url}")
-            return resp
+                except httpx.HTTPError as e:
+                    if group == "eastmoney":
+                        _EM_GATE.record_failure()
+                    raise AStockDataError(
+                        f"{group} 请求失败 {url}: {type(e).__name__}"
+                    ) from e
+                if resp.status_code != 200:
+                    # 403 立即熔断且不重试; 其余状态计入连续失败
+                    if group == "eastmoney":
+                        _EM_GATE.record_failure(resp.status_code)
+                    raise AStockDataError(f"{group} HTTP {resp.status_code} {url}")
+                return resp
+            raise AssertionError("unreachable")  # pragma: no cover
 
     def _cached(self, key: str, ttl: float, fetch):
         now = time.monotonic()
@@ -206,11 +309,14 @@ class AStockDataClient:
 
     # ---- 东财 clist(全市场快照/名单) ----
     def eastmoney_clist(self, fs: str, fields: str, page_size: int = 500) -> list[dict]:
-        """clist 全量翻页(串行 ≥1s/页)。push2 失败换 push2delay(延迟约 15 分钟)。"""
+        """clist 全量翻页 (共享门限流 2.0s+抖动/页)。push2 失败换 push2delay
+        (延迟约 15 分钟); 熔断冷却中直接上抛, 两域名都不打。"""
         errors: list[str] = []
         for host in _EM_HOSTS:
             try:
                 return self._eastmoney_clist_host(host, fs, fields, page_size)
+            except EastmoneyCooldownError:
+                raise
             except AStockDataError as e:
                 errors.append(f"{host}: {e}")
                 logger.warning("东财 clist %s 失败, 换下一域名: %s", host, e)
@@ -234,10 +340,13 @@ class AStockDataClient:
             try:
                 payload = resp.json()
             except ValueError as e:
+                _EM_GATE.record_failure()
                 raise AStockDataError(f"东财 clist 非 JSON 响应(fs={fs})") from e
             data = payload.get("data") if isinstance(payload, dict) else None
             if not isinstance(data, dict) or payload.get("rc") != 0:
+                _EM_GATE.record_failure()
                 raise AStockDataError(f"东财 clist 返回异常(fs={fs}): {str(payload)[:120]}")
+            _EM_GATE.record_success()  # 有效页才清零连续失败 (HTTP 200 不算)
             if total is None:
                 try:
                     total = int(data.get("total") or 0)

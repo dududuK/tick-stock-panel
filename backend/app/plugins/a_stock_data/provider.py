@@ -7,7 +7,7 @@ custom.GenericHTTPProvider, services 层零改动即可路由。
   - daily       腾讯不复权日K(沪深; 北交所腾讯不支持, 跳过并告警)
   - minute      腾讯分钟K m1/m5/m15/m30/m60(最近 ≤320 根, 浅历史)
   - full_minute 腾讯 m1 逐票修复轮(无全市场增量端点, 服务降级为仅修复轮 ≥60s)
-  - realtime    东财 clist 全市场快照(串行 ≥1s/页防封); 东财不可用时用已缓存
+  - realtime    东财 clist 全市场快照(共享门限流 2.0s+抖动/页防封); 东财不可用时用已缓存
                 标的池走腾讯批量报价兜底(同插件内降级, 日志明示, 非跨源)
   - depth5      腾讯批量报价五档(9-28 字段)
   - adj_factor  新浪 hfq 因子阶梯 → 单事件比值 ex_factor = f_new / f_prev

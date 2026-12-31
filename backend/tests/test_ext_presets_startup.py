@@ -37,7 +37,7 @@ def test_builtin_presets_ship_with_complete_pull() -> None:
         assert pull.collector_params == {
             "board_type": board_type, "value_col": value_col, "separator": ";",
         }
-        assert pull.schedule_time in ("02:10", "02:35"), f"{preset.id} 未凌晨错峰"
+        assert pull.schedule_time in ("02:10", "02:45"), f"{preset.id} 未凌晨错峰"
         assert pull.timeout_seconds >= 1200, f"{preset.id} 超时覆盖不了整轮拉取"
         assert value_col in {f.name for f in preset.fields}
 
